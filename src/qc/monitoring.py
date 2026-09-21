@@ -62,8 +62,7 @@ class Capture:
 
     @property
     def lignes(self) -> int:
-        # TODO-D3-01 — à écrire.
-        raise NotImplementedError("TODO-D3-01")
+        return len(self.frame)
 
     def summary(self) -> str:
         return (
@@ -86,13 +85,11 @@ class Drift:
 
     @property
     def score_a_derive(self) -> bool:
-        # TODO-D3-02 — à écrire.
-        raise NotImplementedError("TODO-D3-02")
+        return self.p_value_score < P_VALUE_SEUIL
 
     @property
     def jeu_a_derive(self) -> bool:
-        # TODO-D3-03 — à écrire.
-        raise NotImplementedError("TODO-D3-03")
+        return self.part > PART_DERIVEE_SEUIL
 
     def summary(self) -> str:
         lignes = [
@@ -120,8 +117,13 @@ def _inference_time(objet: dict):
     plus tard. La distinction est ce qui permet d'écarter proprement les invocations de
     la construction de la baseline (voir `read_capture`).
     """
-    # TODO-D3-04 — à écrire.
-    raise NotImplementedError("TODO-D3-04")
+    from datetime import datetime
+
+    brut = objet.get("eventMetadata", {}).get("inferenceTime", "")
+    try:
+        return datetime.fromisoformat(brut)
+    except (TypeError, ValueError):
+        return None
 
 
 def _parse_capture(contenu: str, apres=None) -> tuple[list[list[float]], list[float], int]:
@@ -137,14 +139,60 @@ def _parse_capture(contenu: str, apres=None) -> tuple[list[list[float]], list[fl
     enregistrement sans horodatage lisible est conservé : mieux vaut une ligne de trop
     qu'une production silencieusement ignorée.
     """
-    # TODO-D3-05 — à écrire.
-    raise NotImplementedError("TODO-D3-05")
+    mesures: list[list[float]] = []
+    scores: list[float] = []
+    requetes = 0
+
+    for ligne in contenu.splitlines():
+        if not ligne.strip():
+            continue
+        try:
+            objet = json.loads(ligne)
+            enregistrement = objet["captureData"]
+        except (json.JSONDecodeError, KeyError):
+            continue
+
+        if apres is not None:
+            horodatage = _inference_time(objet)
+            if horodatage is not None and horodatage <= apres:
+                continue
+
+        entree = enregistrement.get("endpointInput", {}).get("data", "")
+        sortie = enregistrement.get("endpointOutput", {}).get("data", "")
+
+        lignes_entree = [x for x in entree.replace("\r", "").split("\n") if x.strip()]
+        valeurs_sortie = [
+            x for x in sortie.replace(",", "\n").split("\n") if x.strip()
+        ]
+
+        # Une requête dont l'entrée et la sortie ne s'alignent pas est inexploitable :
+        # on ne saurait pas quel score correspond à quelle pièce. On l'ignore plutôt que
+        # de produire une comparaison fausse.
+        if len(lignes_entree) != len(valeurs_sortie):
+            continue
+
+        retenues = 0
+        for texte, score in zip(lignes_entree, valeurs_sortie):
+            try:
+                mesures.append([float(v) for v in texte.split(",")])
+                scores.append(float(score))
+                retenues += 1
+            except ValueError:
+                continue
+        if retenues:
+            requetes += 1
+
+    return mesures, scores, requetes
 
 
 def baseline_date():
     """Date de dépôt de la baseline, ou None si elle n'existe pas."""
-    # TODO-D3-06 — à écrire.
-    raise NotImplementedError("TODO-D3-06")
+    try:
+        return config.client("s3").head_object(
+            Bucket=config.s3_bucket, Key=f"{BASELINE_PREFIX}/baseline.csv"
+        )["LastModified"]
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def read_capture(
@@ -169,8 +217,61 @@ def read_capture(
     80 prédictions volontairement décalées, noyées dans ces 392 lignes, donnaient
     0 colonne dérivée sur 41.
     """
-    # TODO-D3-07 — à écrire.
-    raise NotImplementedError("TODO-D3-07")
+    s3 = config.client("s3")
+    # La date du fichier reste un PRÉ-filtre valable dans un seul sens : un fichier
+    # déposé avant `apres` ne peut pas contenir d'inférence postérieure. L'inverse est
+    # faux, d'où le second filtre, par enregistrement, dans `_parse_capture`.
+    objets = [
+        o
+        for o in s3.list_objects_v2(
+            Bucket=config.s3_bucket, Prefix=f"{CAPTURE_PREFIX}/"
+        ).get("Contents", [])
+        if o["Size"] > 0 and (apres is None or o["LastModified"] > apres)
+    ]
+
+    if not objets and apres is None:
+        raise MonitoringError(
+            "Aucune donnée capturée dans capture/.\n"
+            "  Deux causes : l'endpoint n'a jamais été invoqué, ou la data capture n'est\n"
+            "  pas activée dans sa configuration — elle ne s'ajoute pas après coup.\n"
+            "  Vérifier : `make check-day1`, contrôles 5 et 6."
+        )
+
+    objets.sort(key=lambda o: o["LastModified"], reverse=True)
+
+    mesures: list[list[float]] = []
+    scores: list[float] = []
+    requetes = 0
+
+    for objet in objets[:max_objets]:
+        contenu = (
+            s3.get_object(Bucket=config.s3_bucket, Key=objet["Key"])["Body"]
+            .read()
+            .decode("utf-8")
+        )
+        m, s, r = _parse_capture(contenu, apres=apres)
+        mesures += m
+        scores += s
+        requetes += r
+
+    if not mesures and apres is not None:
+        raise MonitoringError(
+            "Aucune prédiction capturée depuis la construction de la baseline.\n"
+            "  La comparaison n'aurait porté que sur la baseline elle-même.\n"
+            "  Corriger : invoquer l'endpoint, puis attendre une à deux minutes."
+        )
+
+    if not mesures:
+        raise MonitoringError(
+            f"{len(objets)} fichier(s) de capture lus, aucune prédiction exploitable.\n"
+            "  Le format attendu est du JSONL avec captureData.endpointInput.data."
+        )
+
+    frame = pd.DataFrame(mesures, columns=colonnes[: len(mesures[0])] if colonnes else None)
+    frame.columns = [str(c) for c in frame.columns]
+    frame[SCORE_COLUMN] = scores
+
+    return Capture(frame=frame, requetes=requetes)
 
 
 # ----------------------------------------------------------------------- baseline
@@ -185,8 +286,25 @@ def build_baseline(source: Path | None = None) -> pd.DataFrame:
     régularisée, la logistique choisit ses coefficients pour CES pièces-là, et son seuil
     F2 a été sélectionné sur des prédictions issues de ce même train.
     """
-    # TODO-D3-08 — à écrire.
-    raise NotImplementedError("TODO-D3-08")
+    from qc import inference
+
+    source = source or DATA_DIR / "test.csv"
+    if not source.is_file():
+        raise MonitoringError(
+            f"{source} est absent.\n  Corriger : `uv run qc load` d'abord."
+        )
+
+    brut = pd.read_csv(source, header=None)
+    # Première colonne = cible, format du contrat d'entraînement (voir
+    # secom.Split.write_csv). L'endpoint ne doit jamais la recevoir.
+    mesures = brut.iloc[:, 1:]
+    mesures.columns = [f"sensor_{i:03d}" for i in range(mesures.shape[1])]
+
+    predictions = inference.predict(mesures.values.tolist())
+
+    reference = mesures.copy()
+    reference[SCORE_COLUMN] = [p.score for p in predictions]
+    return reference
 
 
 def save_baseline(reference: pd.DataFrame) -> str:
@@ -195,14 +313,29 @@ def save_baseline(reference: pd.DataFrame) -> str:
     Le versioning du bucket protège cette référence : comparer une production à une
     baseline suppose que la baseline n'a pas été remplacée entre-temps.
     """
-    # TODO-D3-09 — à écrire.
-    raise NotImplementedError("TODO-D3-09")
+    cle = f"{BASELINE_PREFIX}/baseline.csv"
+    config.client("s3").put_object(
+        Bucket=config.s3_bucket,
+        Key=cle,
+        Body=reference.to_csv(index=False).encode("utf-8"),
+        ServerSideEncryption="AES256",
+    )
+    return f"s3://{config.s3_bucket}/{cle}"
 
 
 def load_baseline() -> pd.DataFrame:
     """Relit la référence déposée dans S3."""
-    # TODO-D3-10 — à écrire.
-    raise NotImplementedError("TODO-D3-10")
+    import io
+
+    try:
+        corps = config.client("s3").get_object(
+            Bucket=config.s3_bucket, Key=f"{BASELINE_PREFIX}/baseline.csv"
+        )["Body"].read()
+    except Exception as exc:  # noqa: BLE001
+        raise MonitoringError(
+            "Aucune baseline dans S3.\n  Corriger : `uv run qc drift` la construit."
+        ) from exc
+    return pd.read_csv(io.BytesIO(corps))
 
 
 # -------------------------------------------------------------------------- dérive
@@ -215,8 +348,30 @@ def compare(reference: pd.DataFrame, courant: pd.DataFrame, sortie: Path | None 
     colonnes communes et ignore les autres en silence : une comparaison portant sur zéro
     colonne commune renvoie « aucune dérive », ce qui ressemble à un succès.
     """
-    # TODO-D3-11 — à écrire.
-    raise NotImplementedError("TODO-D3-11")
+    from evidently import DataDefinition, Dataset, Report
+    from evidently.presets import DataDriftPreset
+
+    communes = [c for c in reference.columns if c in courant.columns]
+    if len(communes) < 2:
+        raise MonitoringError(
+            "Référence et production n'ont pas de colonnes communes.\n"
+            f"  référence : {list(reference.columns)[:4]}…\n"
+            f"  production : {list(courant.columns)[:4]}…\n"
+            "  Passer les noms de colonnes à `read_capture(colonnes=…)`."
+        )
+
+    definition = DataDefinition(numerical_columns=communes)
+    rapport = Report([DataDriftPreset()])
+    snapshot = rapport.run(
+        reference_data=Dataset.from_pandas(reference[communes], data_definition=definition),
+        current_data=Dataset.from_pandas(courant[communes], data_definition=definition),
+    )
+
+    sortie = sortie or DATA_DIR / "reports" / "drift.html"
+    sortie.parent.mkdir(parents=True, exist_ok=True)
+    snapshot.save_html(str(sortie))
+
+    return _lire_resultat(snapshot.dict(), len(communes), sortie)
 
 
 def _lire_resultat(resultat: dict, colonnes: int, rapport: Path) -> Drift:
@@ -226,14 +381,44 @@ def _lire_resultat(resultat: dict, colonnes: int, rapport: Path) -> Drift:
     la 0.4 : la lecture renvoie alors None partout, et le rapport paraît vide alors qu'il
     est complet (décision D18).
     """
-    # TODO-D3-12 — à écrire.
-    raise NotImplementedError("TODO-D3-12")
+    derivees, part, p_score = 0, 0.0, 1.0
+    details: dict[str, float] = {}
+
+    for metrique in resultat.get("metrics", []):
+        nom = metrique.get("metric_name", "")
+        valeur = metrique.get("value")
+
+        if nom.startswith("DriftedColumnsCount") and isinstance(valeur, dict):
+            derivees = int(valeur.get("count", 0))
+            part = float(valeur.get("share", 0.0))
+
+        elif nom.startswith("ValueDrift(column=") and isinstance(valeur, (int, float)):
+            colonne = nom.split("column=", 1)[1].split(",", 1)[0]
+            details[colonne] = float(valeur)
+            if colonne == SCORE_COLUMN:
+                p_score = float(valeur)
+
+    return Drift(
+        colonnes_derivees=derivees,
+        colonnes_totales=colonnes,
+        part=part,
+        p_value_score=p_score,
+        rapport_html=rapport,
+        details=details,
+    )
 
 
 def publish_report(rapport: Path) -> str:
     """Dépose le rapport HTML dans S3 et renvoie son URI."""
-    # TODO-D3-13 — à écrire.
-    raise NotImplementedError("TODO-D3-13")
+    cle = f"{REPORTS_PREFIX}/{rapport.name}"
+    config.client("s3").put_object(
+        Bucket=config.s3_bucket,
+        Key=cle,
+        Body=rapport.read_bytes(),
+        ContentType="text/html",
+        ServerSideEncryption="AES256",
+    )
+    return f"s3://{config.s3_bucket}/{cle}"
 
 
 # ------------------------------------------------------------------------ MLflow
@@ -246,8 +431,37 @@ def log_to_mlflow(drift: Drift, capture: Capture) -> str:
     exécution mais de pouvoir en comparer plusieurs : c'est la courbe de la p-value sur
     trois exécutions qui montre la dérive, pas un chiffre isolé.
     """
-    # TODO-D3-14 — à écrire.
-    raise NotImplementedError("TODO-D3-14")
+    if not config.mlflow_tracking_uri:
+        raise MonitoringError(
+            "MLFLOW_TRACKING_URI est vide dans .env.\n"
+            "  Le serveur est créé par le socle avec create_mlflow = true, puis\n"
+            "  `make env-from-tf TEAM_ID=<groupe>`."
+        )
+
+    import mlflow
+
+    mlflow.set_tracking_uri(config.mlflow_tracking_uri)
+    mlflow.set_experiment(f"qc-{config.team_id}")
+
+    with mlflow.start_run() as execution:
+        mlflow.log_params(
+            {
+                "endpoint": config.endpoint_name,
+                "lignes_production": capture.lignes,
+                "requetes": capture.requetes,
+            }
+        )
+        mlflow.log_metrics(
+            {
+                "colonnes_derivees": drift.colonnes_derivees,
+                "part_derivee": drift.part,
+                "p_value_score": drift.p_value_score,
+                "score_moyen": float(capture.frame[SCORE_COLUMN].mean()),
+            }
+        )
+        if drift.rapport_html.is_file():
+            mlflow.log_artifact(str(drift.rapport_html))
+        return execution.info.run_id
 
 
 # -------------------------------------------------------------------- CloudWatch
@@ -260,8 +474,48 @@ def endpoint_metrics(minutes: int = 60) -> dict[str, float]:
     millisecondes, une latence de 400 ms paraît être de 400 000 ms, et on croit à un
     incident.
     """
-    # TODO-D3-15 — à écrire.
-    raise NotImplementedError("TODO-D3-15")
+    from datetime import datetime, timedelta, timezone
+
+    fin = datetime.now(timezone.utc)
+    debut = fin - timedelta(minutes=minutes)
+    dimensions = [
+        {"Name": "EndpointName", "Value": config.endpoint_name},
+        {"Name": "VariantName", "Value": "AllTraffic"},
+    ]
+
+    requetes = [
+        ("invocations", "Invocations", "Sum"),
+        ("erreurs_4xx", "Invocation4XXErrors", "Sum"),
+        ("erreurs_5xx", "Invocation5XXErrors", "Sum"),
+        ("latence_us", "ModelLatency", "Average"),
+    ]
+
+    reponse = config.client("cloudwatch").get_metric_data(
+        MetricDataQueries=[
+            {
+                "Id": identifiant,
+                "MetricStat": {
+                    "Metric": {
+                        "Namespace": "AWS/SageMaker",
+                        "MetricName": metrique,
+                        "Dimensions": dimensions,
+                    },
+                    "Period": 300,
+                    "Stat": statistique,
+                },
+            }
+            for identifiant, metrique, statistique in requetes
+        ],
+        StartTime=debut,
+        EndTime=fin,
+    )
+
+    return {
+        serie["Id"]: float(sum(serie["Values"]) / len(serie["Values"]))
+        if serie["Values"] and serie["Id"] == "latence_us"
+        else float(sum(serie["Values"]))
+        for serie in reponse["MetricDataResults"]
+    }
 
 
 def alarm_states() -> dict[str, str]:
@@ -270,8 +524,10 @@ def alarm_states() -> dict[str, str]:
     `INSUFFICIENT_DATA` n'est pas une panne : une alarme sans données récentes est dans
     cet état, ce qui est normal sur un endpoint qu'on vient d'allumer.
     """
-    # TODO-D3-16 — à écrire.
-    raise NotImplementedError("TODO-D3-16")
+    alarmes = config.client("cloudwatch").describe_alarms(
+        AlarmNamePrefix=f"qc-{config.team_id}-"
+    )["MetricAlarms"]
+    return {a["AlarmName"]: a["StateValue"] for a in alarmes}
 
 
 def websocket_handshake_status(
@@ -287,5 +543,19 @@ def websocket_handshake_status(
     101 : l'application accepte le navigateur. 403 : protection XSRF/CORS mal
     configurée — vérifier STREAMLIT_BROWSER_SERVER_ADDRESS dans la définition de tâche.
     """
-    # TODO-D3-17 — à écrire.
-    raise NotImplementedError("TODO-D3-17")
+    import http.client
+
+    connexion = http.client.HTTPConnection(hote, port, timeout=timeout)
+    try:
+        connexion.putrequest("GET", chemin, skip_accept_encoding=True)
+        connexion.putheader("Connection", "Upgrade")
+        connexion.putheader("Upgrade", "websocket")
+        connexion.putheader("Sec-WebSocket-Version", "13")
+        connexion.putheader("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        connexion.putheader("Origin", origine)
+        connexion.endheaders()
+        return connexion.getresponse().status
+    except OSError:
+        return 0
+    finally:
+        connexion.close()

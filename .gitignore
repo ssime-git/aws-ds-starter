@@ -47,3 +47,5 @@ discovery-report.md
 # Worktrees créés par l'outillage local
 .claude/worktrees/
 .claude/settings.local.json
+*.plan
+slides/pdf/
